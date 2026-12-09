@@ -354,12 +354,12 @@ A focus change takes effect from the next round; the round already queued
 keeps the focus it started with.
 
 With module templates in the config (`module.count`, `slave = module`), a UI
-counts modules 0..`module.count`-1, as the topics do (module 0 is on
-`module.slave_first`). Map the index to the slave
-with the one helper rather than doing the arithmetic in the application:
+knows a module by the id its topics carry: the `module.id` entry, or the index
+0..`module.count`-1. Map that id to the slave with the one helper rather than
+doing the lookup in the application:
 
 ```c
-int slave = modbusmq_module_slave(context, 6);  // module.slave_first + 6; < 0 when off or out of range
+int slave = modbusmq_module_slave(context, 6);  // slave of the module publishing as 6; < 0 when none
 modbusmq_set_focus(context, slave);
 ```
 
@@ -552,11 +552,18 @@ else
     modbusmq_channel_format_value(input, channel, f, value, sizeof(value));
 }
 
-if (modbusmq_channel_publish_decide(channel, f, value, millitime()) == 1)
+char topic[256];
+
+if (modbusmq_channel_topic(input, channel, topic, sizeof(topic)) == 0 &&
+    modbusmq_channel_publish_decide(input, channel, f, value, millitime()) == 1)
 {
-    publish(channel->topic, value);
+    publish(topic, value);
 }
 ```
+
+Read the topic through `modbusmq_channel_topic()`, never `channel->topic`: the
+module copies of a template input share one channel array (2.7.0), so its
+topics still hold `%i`. The publish state lives per input in `input->state`.
 
 `modbusmq_channel_publish_decide()` already judges "unchanged" on the printed
 text, so `on_change`, `min_interval` and `max_interval` work on a serial number

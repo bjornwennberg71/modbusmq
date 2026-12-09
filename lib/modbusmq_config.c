@@ -37,7 +37,7 @@ config_handle_value(char **value)
     char
         *ptr = *value;
     int
-        nlen;
+        nlen = 0;
 
     if (!ptr)
     {
@@ -205,6 +205,14 @@ modbusmq_config_dataformat(const char *value)
     {
         return modbusmq_data_format_uint32_badc;
     }
+    else if (strcmp(value, MODBUSMQ_FORMAT_CDAB) == 0)
+    {
+        return modbusmq_data_format_cdab;
+    }
+    else if (strcmp(value, MODBUSMQ_FORMAT_UCDAB) == 0)
+    {
+        return modbusmq_data_format_uint32_cdab;
+    }
     else if (strcmp(value, MODBUSMQ_FORMAT_FLOAT_BA) == 0)
     {
         return modbusmq_data_format_float_ba;
@@ -273,6 +281,10 @@ modbusmq_config_dataformat(const char *value)
     {
         return modbusmq_data_format_epoch32_badc;
     }
+    else if (strcmp(value, MODBUSMQ_FORMAT_EPOCH32_CDAB) == 0)
+    {
+        return modbusmq_data_format_epoch32_cdab;
+    }
 
     //
     // No assert here. A typo in a config file is the operator's mistake to
@@ -306,6 +318,8 @@ modbusmq_config_dataformat_name(int format)
     case modbusmq_data_format_ba:            return MODBUSMQ_FORMAT_UBA;
     case modbusmq_data_format_uint32_abcd:   return MODBUSMQ_FORMAT_UABCD;
     case modbusmq_data_format_uint32_badc:   return MODBUSMQ_FORMAT_UBADC;
+    case modbusmq_data_format_cdab:          return MODBUSMQ_FORMAT_CDAB;
+    case modbusmq_data_format_uint32_cdab:   return MODBUSMQ_FORMAT_UCDAB;
     case modbusmq_data_format_float_ba:      return MODBUSMQ_FORMAT_FLOAT_BA;
     case modbusmq_data_format_float_abcd:    return MODBUSMQ_FORMAT_FLOAT_ABCD;
     case modbusmq_data_format_float_badc:    return MODBUSMQ_FORMAT_FLOAT_BADC;
@@ -322,6 +336,7 @@ modbusmq_config_dataformat_name(int format)
     case modbusmq_data_format_datetime_regs: return MODBUSMQ_FORMAT_DATETIME_REGS;
     case modbusmq_data_format_epoch32_abcd:  return MODBUSMQ_FORMAT_EPOCH32_ABCD;
     case modbusmq_data_format_epoch32_badc:  return MODBUSMQ_FORMAT_EPOCH32_BADC;
+    case modbusmq_data_format_epoch32_cdab:  return MODBUSMQ_FORMAT_EPOCH32_CDAB;
     default:                                 return "?";
     }
 }
@@ -356,6 +371,11 @@ modbusmq_config_apply_format_version(modbusmq_config_t *config, const char *file
     {
         modbusmq_input_t
             *input = &config->inputs[i];
+
+        if (input->shares_channels)
+        {
+            continue;
+        }
 
         for(int c = 0; c < input->channel_max; ++c)
         {
@@ -901,16 +921,120 @@ config_validate_write_block(int w, modbusmq_write_t *write)
 #define CONFIG_SLAVE_MAX 247
 
 //
-// @brief module.count and module.slave_first.
+// The module keys, which -e may set even when the file does not carry them.
 //
-// Range checks that need both keys wait for config_check_modules(), since the
-// file may set them in either order.
+#define CONFIG_MODULE_NKEYS 4
+static const char *sModuleKeys[CONFIG_MODULE_NKEYS] = { "module.count", "module.slave_first", "module.slave", "module.id" };
+
+//
+// @brief Parse a module.slave / module.id list, "1, 13, 14, 100": each value
+// in min..max and none twice, since two modules on one slave or one topic is
+// always a typo.
+//
+// @return the number of values, or < 0 with a message on stderr
+//
+static int
+config_module_list(const char *key, const char *value, int line_num, int min, int max, int *out)
+{
+    const char
+        *p = value;
+    int
+        n = 0;
+
+    while(*p)
+    {
+        char
+            *end = NULL;
+        long
+            v = strtol(p, &end, 0);
+
+        if (end == p || v < min || v > max || n >= CONFIG_SLAVE_MAX)
+        {
+            modbusmq_logf(MODBUSMQ_LOG_ERROR, "%d: %s=%s: a list of at most %d values, each %d..%d\n", line_num, key, value, CONFIG_SLAVE_MAX, min, max);
+            return -1;
+        }
+        for(int i = 0; i < n; ++i)
+        {
+            if (out[i] == v)
+            {
+                modbusmq_logf(MODBUSMQ_LOG_ERROR, "%d: %s=%s: %ld is listed twice\n", line_num, key, value, v);
+                return -1;
+            }
+        }
+        out[n++] = (int)v;
+
+        p = end;
+        while(*p == ',' || *p == ' ' || *p == '\t')
+        {
+            p++;
+        }
+    }
+    if (n == 0)
+    {
+        modbusmq_logf(MODBUSMQ_LOG_ERROR, "%d: %s is empty\n", line_num, key);
+        return -1;
+    }
+    return n;
+}
+
+//
+// @brief module.count, module.slave_first, module.slave and module.id.
+//
+// Range checks that need several keys wait for config_check_modules(), since
+// the file may set them in any order.
 //
 // @return 0 when handled, 1 when key is not a module key, < 0 on a bad value
 //
 static int
 config_module_key(modbusmq_config_t *config, const char *key, const char *value, int line_num)
 {
+    int
+        list[CONFIG_SLAVE_MAX];
+
+    if (strcmp(key, "module.slave") == 0)
+    {
+        int
+            n = config_module_list(key, value, line_num, 1, CONFIG_SLAVE_MAX, list);
+        if (n < 0)
+        {
+            return -1;
+        }
+        free(config->module_slaves);
+        config->module_slaves = malloc(n);
+        if (!config->module_slaves)
+        {
+            modbusmq_logf(MODBUSMQ_LOG_ERROR, "Unable to allocate: %s\n", strerror(errno));
+            return -1;
+        }
+        for(int i = 0; i < n; ++i)
+        {
+            config->module_slaves[i] = (uint8_t)list[i];
+        }
+        config->module_nslaves = n;
+        return 0;
+    }
+    if (strcmp(key, "module.id") == 0)
+    {
+        int
+            n = config_module_list(key, value, line_num, 0, UINT16_MAX, list);
+        if (n < 0)
+        {
+            return -1;
+        }
+        free(config->module_ids);
+        config->module_ids = malloc(n * sizeof(uint16_t));
+        if (!config->module_ids)
+        {
+            modbusmq_logf(MODBUSMQ_LOG_ERROR, "Unable to allocate: %s\n", strerror(errno));
+            return -1;
+        }
+        for(int i = 0; i < n; ++i)
+        {
+            config->module_ids[i] = (uint16_t)list[i];
+        }
+        config->module_nids = n;
+        return 0;
+    }
     if (strcmp(key, "module.count") == 0)
     {
         config->module_count = (int)strtol(value, NULL, 0);
@@ -935,13 +1059,33 @@ config_module_key(modbusmq_config_t *config, const char *key, const char *value,
 }
 
 //
-// @brief The last slave id must still be a unicast one.
+// @brief Settle module.count from the lists, which must agree with it and with
+// each other, and keep the last linear slave id a unicast one.
 //
-// @return 0 when module.count and module.slave_first fit together, < 0 otherwise
+// @return 0 when the module keys fit together, < 0 otherwise
 //
 static int
 config_check_modules(modbusmq_config_t *config)
 {
+    int
+        nlist = config->module_nslaves ? config->module_nslaves : config->module_nids;
+
+    if ((config->module_nslaves && config->module_nids && config->module_nslaves != config->module_nids) ||
+        (nlist && config->module_count && config->module_count != nlist))
+    {
+        modbusmq_logf(MODBUSMQ_LOG_ERROR, "module.count = %d, module.slave lists %d and module.id %d: they must agree\n",
+                config->module_count, config->module_nslaves, config->module_nids);
+        return -1;
+    }
+    if (nlist)
+    {
+        config->module_count = nlist;
+    }
+    if (config->module_nslaves)
+    {
+        return 0;
+    }
+
     int
         last = config->module_slave_first + config->module_count - 1;
 
@@ -952,6 +1096,21 @@ config_check_modules(modbusmq_config_t *config)
         return -1;
     }
     return 0;
+}
+
+//
+// @brief The slave and the %i id of module m, from the lists when set.
+//
+static int
+config_module_slave(const modbusmq_config_t *config, int m)
+{
+    return config->module_slaves ? config->module_slaves[m] : config->module_slave_first + m;
+}
+
+static int
+config_module_id(const modbusmq_config_t *config, int m)
+{
+    return config->module_ids ? config->module_ids[m] : m;
 }
 
 //
@@ -1037,6 +1196,12 @@ config_strdup(const char *s)
 static void
 config_free_input_channels(modbusmq_input_t *input)
 {
+    if (input->shares_channels)
+    {
+        input->channels    = NULL;
+        input->channel_max = 0;
+        return;
+    }
     for(int c = 0; c < input->channel_max; ++c)
     {
         free(input->channels[c].topic);
@@ -1067,46 +1232,29 @@ config_free_write(modbusmq_write_t *write)
 }
 
 //
-// @brief One module's copy of a template input: every string and the channel
-// array are its own, so the copies never share a topic to rewrite.
+// @brief One module's copy of a template input. Module 0's copy takes over
+// the template's channel array, the later ones share it: the channels are
+// the same config, so only the slave, the module and the publish state differ.
 //
 static void
-config_copy_input(modbusmq_input_t *dst, const modbusmq_input_t *src, int module, int slave)
+config_copy_input(modbusmq_input_t *dst, const modbusmq_input_t *src, int module, int id, int slave)
 {
-    *dst        = *src;
-    dst->module = module;
-    dst->slave  = slave;
-
-    if (src->channel_max <= 0 || !src->channels)
-    {
-        dst->channels = NULL;
-        return;
-    }
-
-    dst->channels = malloc(src->channel_max * sizeof(modbusmq_channel_t));
-    if (!dst->channels)
-    {
-        modbusmq_logf(MODBUSMQ_LOG_ERROR, "Unable to allocate: %s\n", strerror(errno));
-        exit(2);
-    }
-    memcpy(dst->channels, src->channels, src->channel_max * sizeof(modbusmq_channel_t));
-
-    for(int c = 0; c < src->channel_max; ++c)
-    {
-        dst->channels[c].topic      = config_strdup(src->channels[c].topic);
-        dst->channels[c].value_text = config_strdup(src->channels[c].value_text);
-        dst->channels[c].timefmt    = config_strdup(src->channels[c].timefmt);
-    }
+    *dst                 = *src;
+    dst->module          = module;
+    dst->module_id       = id;
+    dst->slave           = slave;
+    dst->shares_channels = (module > 0);
 }
 
 //
 // @brief The write counterpart of config_copy_input().
 //
 static void
-config_copy_write(modbusmq_write_t *dst, const modbusmq_write_t *src, int module, int slave)
+config_copy_write(modbusmq_write_t *dst, const modbusmq_write_t *src, int module, int id, int slave)
 {
     *dst           = *src;
     dst->module    = module;
+    dst->module_id = id;
     dst->slave     = slave;
     dst->has_slave = 1;
     dst->name      = config_strdup(src->name);
@@ -1201,21 +1349,53 @@ config_expand_inputs(modbusmq_config_t *config)
                 }
                 continue;
             }
-            config_copy_input(&inputs[n++], src, m, config->module_slave_first + m);
+            config_copy_input(&inputs[n++], src, m, config_module_id(config, m), config_module_slave(config, m));
         }
     }
 
-    for(int i = 0; i < config->input_max; ++i)
-    {
-        if (config->inputs[i].module == CONFIG_MODULE_TEMPLATE)
-        {
-            config_free_input_channels(&config->inputs[i]);
-        }
-    }
-    free(config->inputs);
+    free(config->inputs); // the channel arrays moved to the module 0 copies
 
     config->inputs    = inputs;
     config->input_max = total;
+    return 0;
+}
+
+//
+// @brief Give every input its publish state, all of it in one allocation.
+//
+// @return 0 on success, < 0 with a message on stderr
+//
+static int
+config_alloc_state(modbusmq_config_t *config)
+{
+    int
+        nstate = 0;
+
+    for(int i = 0; i < config->input_max; ++i)
+    {
+        nstate += config->inputs[i].channel_max;
+    }
+    if (nstate == 0)
+    {
+        return 0;
+    }
+
+    free(config->channel_state);
+    config->channel_state = calloc(nstate, sizeof(modbusmq_channel_state_t));
+    if (!config->channel_state)
+    {
+        modbusmq_logf(MODBUSMQ_LOG_ERROR, "Unable to allocate: %s\n", strerror(errno));
+        return -1;
+    }
+
+    modbusmq_channel_state_t
+        *state = config->channel_state;
+
+    for(int i = 0; i < config->input_max; ++i)
+    {
+        config->inputs[i].state = state;
+        state += config->inputs[i].channel_max;
+    }
     return 0;
 }
 
@@ -1287,7 +1467,7 @@ config_expand_writes(modbusmq_config_t *config)
                 }
                 continue;
             }
-            config_copy_write(&writes[n++], src, m, config->module_slave_first + m);
+            config_copy_write(&writes[n++], src, m, config_module_id(config, m), config_module_slave(config, m));
         }
     }
 
@@ -1306,35 +1486,91 @@ config_expand_writes(modbusmq_config_t *config)
 }
 
 //
-// @brief Substitute the module index into one topic: %i is the index, %% is
-// a literal %, and any other % is left as it is.
+// @brief Write topic to out with %i replaced by the module index and %% by a
+// literal %; any other % is left as it is.
 //
-// @param topic: in/out, replaced when it has a % in it
-// @param module: the index 0..module.count-1, or CONFIG_MODULE_NONE for an
-//        entry with a fixed slave, where %i is an error
-// @param label: who the topic belongs to, for the message
-//
-// @return the number of %i replaced, or < 0 with a message on stderr
+// @return the number of %i replaced, -1 for a %i with module < 0, -2 when
+//         out is too small
 //
 static int
-config_topic_module(char **topic, int module, const char *label)
+config_topic_expand(const char *topic, int module, char *out, int size)
+{
+    const char
+        *p = topic;
+    int
+        n      = 0,
+        nindex = 0;
+
+    while(*p)
+    {
+        int
+            room = size - n;
+
+        if (p[0] == '%' && p[1] == '%')
+        {
+            if (room < 2)
+            {
+                return -2;
+            }
+            out[n++] = '%';
+            p += 2;
+        }
+        else if (p[0] == '%' && p[1] == 'i')
+        {
+            if (module < 0)
+            {
+                return -1;
+            }
+            int
+                w = snprintf(out + n, room, "%d", module);
+            if (w >= room)
+            {
+                return -2;
+            }
+            n += w;
+            p += 2;
+            nindex++;
+        }
+        else
+        {
+            if (room < 2)
+            {
+                return -2;
+            }
+            out[n++] = *p++;
+        }
+    }
+    out[n] = 0;
+    return nindex;
+}
+
+//
+// @brief Substitute the module index into one topic, see config_topic_expand().
+//
+// @param topic: in/out, replaced when it has a % in it
+// @param module: the module id %i prints, or CONFIG_MODULE_NONE for an
+//        entry with a fixed slave, where %i is an error
+// @param label: who the topic belongs to, for the message
+// @param replace: 0 only counts the %i and leaves the topic as it is
+//
+// @return the number of %i in the topic, or < 0 with a message on stderr
+//
+static int
+config_topic_module(char **topic, int module, const char *label, int replace)
 {
     if (!topic || !*topic || !strchr(*topic, '%'))
     {
         return 0;
     }
 
-    const char
-        *p = *topic;
     //
     // %i is two characters and the index at most three digits, so twice the
     // length is always room enough.
     //
-    char
-        *out = malloc(2 * strlen(p) + 1),
-        *o   = out;
     int
-        nindex = 0;
+        size = 2 * strlen(*topic) + 1;
+    char
+        *out = malloc(size);
 
     if (!out)
     {
@@ -1342,36 +1578,42 @@ config_topic_module(char **topic, int module, const char *label)
         exit(2);
     }
 
-    while(*p)
+    int
+        nindex = config_topic_expand(*topic, module, out, size);
+    if (nindex < 0)
     {
-        if (p[0] == '%' && p[1] == '%')
-        {
-            *o++ = '%';
-            p += 2;
-        }
-        else if (p[0] == '%' && p[1] == 'i')
-        {
-            if (module < 0)
-            {
-                modbusmq_logf(MODBUSMQ_LOG_ERROR, "%s: topic %s uses %%i, which only a slave = module entry may (%%%% for a literal %%)\n",
-                        label, *topic);
-                free(out);
-                return -1;
-            }
-            o += sprintf(o, "%d", module);
-            p += 2;
-            nindex++;
-        }
-        else
-        {
-            *o++ = *p++;
-        }
+        modbusmq_logf(MODBUSMQ_LOG_ERROR, "%s: topic %s uses %%i, which only a slave = module entry may (%%%% for a literal %%)\n",
+                label, *topic);
+        free(out);
+        return -1;
     }
-    *o = 0;
+    if (!replace)
+    {
+        free(out);
+        return nindex;
+    }
 
     free(*topic);
     *topic = out;
     return nindex;
+}
+
+//
+// A channel topic for publishing. A template input's channels are shared by
+// every module, so their %i is put in here rather than at parse time.
+//
+int
+modbusmq_channel_topic(const modbusmq_input_t *input, const modbusmq_channel_t *channel, char *buf, int size)
+{
+    if (!input || !channel || !channel->topic || !buf || size <= 0)
+    {
+        return -1;
+    }
+    if (input->module < 0)
+    {
+        return snprintf(buf, size, "%s", channel->topic) < size ? 0 : -1;
+    }
+    return config_topic_expand(channel->topic, input->module_id, buf, size) < 0 ? -1 : 0;
 }
 
 //
@@ -1380,7 +1622,8 @@ config_topic_module(char **topic, int module, const char *label)
 //
 // Every topic of a template must carry %i: without it all the modules would
 // publish to (or subscribe to) the one topic, and the last reading in would
-// silently stand for every module.
+// silently stand for every module. A template input's channel topics keep
+// their %i, since the channels are shared; modbusmq_channel_topic() puts it in.
 //
 // @return 0 on success, < 0 with a message on stderr
 //
@@ -1395,6 +1638,11 @@ config_apply_module_topics(modbusmq_config_t *config)
         modbusmq_input_t
             *input = &config->inputs[i];
 
+        if (input->shares_channels)
+        {
+            continue; // checked on module 0's copy
+        }
+
         for(int c = 0; c < input->channel_max; ++c)
         {
             modbusmq_channel_t
@@ -1408,7 +1656,7 @@ config_apply_module_topics(modbusmq_config_t *config)
             config_input_label(label, sizeof(label), i, c, input);
 
             int
-                rc = config_topic_module(&channel->topic, input->module, label);
+                rc = config_topic_module(&channel->topic, input->module < 0 ? input->module : input->module_id, label, input->module < 0);
             if (rc < 0)
             {
                 return -1;
@@ -1431,7 +1679,7 @@ config_apply_module_topics(modbusmq_config_t *config)
         snprintf(label, sizeof(label), "write.%d (%s)", w+1, config_write_name(name, sizeof(name), write));
 
         int
-            rc = config_topic_module(&write->topic, write->module, label);
+            rc = config_topic_module(&write->topic, write->module < 0 ? write->module : write->module_id, label, 1);
         if (rc < 0)
         {
             return -1;
@@ -1447,7 +1695,7 @@ config_apply_module_topics(modbusmq_config_t *config)
             continue;
         }
 
-        rc = config_topic_module(&write->ack_topic, write->module, label);
+        rc = config_topic_module(&write->ack_topic, write->module < 0 ? write->module : write->module_id, label, 1);
         if (rc < 0)
         {
             return -1;
@@ -1478,8 +1726,7 @@ config_parse_stream(FILE *fp, const char *name)
         line_len = 0;
     int
         line_num = 0,
-        seen_module_count       = 0,
-        seen_module_slave_first = 0;
+        seen_module             = 0; // bit per sModuleKeys entry
     if (!modbusmq_config)
     {
         modbusmq_config = malloc(sizeof(modbusmq_config_t));
@@ -1685,13 +1932,12 @@ config_parse_stream(FILE *fp, const char *name)
             {
                 config_unknown_key(line_num, key, value);
             }
-            else if (key[7] == 'c')
+            for(int k = 0; k < CONFIG_MODULE_NKEYS; ++k)
             {
-                seen_module_count = 1;
-            }
-            else
-            {
-                seen_module_slave_first = 1;
+                if (strcmp(key, sModuleKeys[k]) == 0)
+                {
+                    seen_module |= 1 << k;
+                }
             }
         }
         else if (strcmp(key, "input.max") == 0)
@@ -2610,23 +2856,18 @@ config_parse_stream(FILE *fp, const char *name)
     //
     // An override replaces a line the file has, and a file with templates
     // often leaves module.slave_first at its default of 1 -- which is the key
-    // a site most needs to change. So the two module keys alone are also
-    // taken from -e when the file does not carry them.
+    // a site most needs to change. So the module keys alone are also taken
+    // from -e when the file does not carry them.
     //
-    if (!seen_module_count)
+    for(int k = 0; k < CONFIG_MODULE_NKEYS; ++k)
     {
-        const char
-            *override = config_override_lookup("module.count");
-        if (override && config_module_key(modbusmq_config, "module.count", override, 0) < 0)
+        if (seen_module & (1 << k))
         {
-            return -1;
+            continue;
         }
-    }
-    if (!seen_module_slave_first)
-    {
         const char
-            *override = config_override_lookup("module.slave_first");
-        if (override && config_module_key(modbusmq_config, "module.slave_first", override, 0) < 0)
+            *override = config_override_lookup(sModuleKeys[k]);
+        if (override && config_module_key(modbusmq_config, sModuleKeys[k], override, 0) < 0)
         {
             return -1;
         }
@@ -2639,7 +2880,8 @@ config_parse_stream(FILE *fp, const char *name)
     //
     if (config_check_modules(modbusmq_config) < 0 ||
         config_expand_inputs(modbusmq_config) < 0 ||
-        config_expand_writes(modbusmq_config) < 0)
+        config_expand_writes(modbusmq_config) < 0 ||
+        config_alloc_state(modbusmq_config) < 0)
     {
         return -1;
     }
@@ -3043,6 +3285,10 @@ config_parse_stream(FILE *fp, const char *name)
         {
             modbusmq_input_t
                 *input = &modbusmq_config->inputs[i];
+            if (input->shares_channels)
+            {
+                continue; // prefixed through module 0's copy
+            }
             for(int c = 0; c < input->channel_max; ++c)
             {
                 modbusmq_channel_t
@@ -3235,6 +3481,9 @@ modbusmq_config_close()
     if (modbusmq_config->modbusmq_connect) { free(modbusmq_config->modbusmq_connect); }
 
     free(modbusmq_config->inputs);
+    free(modbusmq_config->channel_state);
+    free(modbusmq_config->module_slaves);
+    free(modbusmq_config->module_ids);
     free(modbusmq_config);
 
     modbusmq_config = 0;
@@ -3253,20 +3502,16 @@ modbusmq_config_reset_publish_state(modbusmq_config_t *config)
         return;
     }
 
+    int
+        nstate = 0;
+
     for(int i = 0; i < config->input_max; ++i)
     {
-        modbusmq_input_t
-            *input = &config->inputs[i];
-
-        for(int c = 0; c < input->channel_max; ++c)
-        {
-            modbusmq_channel_t
-                *channel = &input->channels[c];
-
-            channel->published       = 0;
-            channel->last_value      = 0;
-            channel->last_publish_ms = 0;
-        }
+        nstate += config->inputs[i].channel_max;
+    }
+    if (config->channel_state)
+    {
+        memset(config->channel_state, 0, nstate * sizeof(modbusmq_channel_state_t));
     }
 }
 

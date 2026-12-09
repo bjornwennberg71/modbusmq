@@ -286,6 +286,17 @@ module.slave_first = 39   # slave id of module 0 (default 1)
 |---|---|---|
 | `module.count` | 0 | 0..247; 0 means no template is allowed |
 | `module.slave_first` | 1 | 1..247; the last module (`slave_first + count - 1`) must be 247 or less |
+| `module.slave` | unset | list of slave ids, one per module, replaces `slave_first + i` |
+| `module.id` | unset | list of ids `%i` prints, one per module, replaces the index |
+
+When the slaves or the ids are not consecutive, list them. The list length is
+the module count, so `module.count` may be left out; if set, it and both lists
+must agree. A value listed twice is a parse error:
+
+```
+module.slave = 1, 2, 3, 4      # module i on the i-th slave
+module.id    = 1, 13, 14, 100  # and publishing as battery/13/... and so on
+```
 
 **Expansion.** Right after the file is read, every input with
 `input.N.slave = module` is replaced by `module.count` copies, copy *i*
@@ -303,8 +314,9 @@ else -- validation, publish defaults, `mqtt.topic_prefix`, round mode -- sees
 the expanded inputs. Messages name the expanded input and its module:
 `input.4.channel.1 (module 1, slave 40): ...`.
 
-**Topics carry the module index, never the slave id.** `%i` in a topic is
-replaced by the index, 0..`module.count`-1; `%%` is a literal `%`, and any other
+**Topics carry the module id, never the slave id.** `%i` in a topic is
+replaced by the module's `module.id` entry, or without one by the index
+0..`module.count`-1; `%%` is a literal `%`, and any other
 `%` is left alone. `%i` also works in `mqtt.topic_prefix`, which is applied
 first (then every input must be a template). Two mistakes are parse errors:
 
@@ -317,9 +329,12 @@ follows the expanded topic). A broadcast write (`slave = 0`) is numeric and
 never expands.
 
 **Round mode** works unchanged: the copies differ in slave, so the deep inputs
-are read one module per round. A program that shows module *i* maps the index
+are read one module per round. A program that shows module *i* maps its id
 to the slave for `modbusmq_set_focus()` with `modbusmq_module_slave()`, see
 [LIBMODBUSMQ.md](../LIBMODBUSMQ.md).
+
+**Memory.** The input copies share the template's channels, so a module costs
+one input and a small publish state per channel, not a copy of the channels.
 
 **Per site.** The same file serves every site; the site sets the two keys with
 `-e`. Unlike other keys, these two are also taken from `-e` when the file does
@@ -469,7 +484,7 @@ Only `offset`, `format`, and `topic` are required — plus `length` or `nregiste
 
 ### Data formats
 
-The name says the type, the suffix says the byte order: `ab` high byte first, `ba` low byte first, `abcd` and `badc` the 32-bit equivalents. `int_*` is signed, `uint_*` is unsigned.
+The name says the type, the suffix says the byte order: `ab` high byte first, `ba` low byte first, `abcd` and `badc` the 32-bit equivalents (`badc` swaps the bytes inside each register), and `cdab` the two registers swapped, low register first. `int_*` is signed, `uint_*` is unsigned.
 
 | Format        | Size   | Description                          |
 |---------------|--------|--------------------------------------|
@@ -483,6 +498,8 @@ The name says the type, the suffix says the byte order: `ab` high byte first, `b
 | `uint_badc`   | 4 bytes | unsigned 32-bit, mixed-endian       |
 | `int_abcd`    | 4 bytes | signed 32-bit, big-endian           |
 | `int_badc`    | 4 bytes | signed 32-bit, mixed-endian         |
+| `uint_cdab`   | 4 bytes | unsigned 32-bit, low word first     |
+| `int_cdab`    | 4 bytes | signed 32-bit, low word first (Carlo Gavazzi EM24) |
 | `float_abcd`  | 4 bytes | IEEE 754 float, big-endian          |
 | `float_badc`  | 4 bytes | IEEE 754 float, mixed-endian (BADC) |
 | `float_dcba`  | 4 bytes | IEEE 754 float, little-endian       |
@@ -536,7 +553,8 @@ float on the way.
 | `date_ymd_abcd` | 4 bytes     | `uint16` year, then a byte each of month and day → `2026-09-14` |
 | `datetime_regs` | 12 bytes    | six registers: year, month, day, hour, minute, second |
 | `epoch32_abcd`  | 4 bytes     | `uint32` seconds since 1970-01-01 → ISO 8601 |
-| `epoch32_badc`  | 4 bytes     | the same, with the two registers swapped |
+| `epoch32_badc`  | 4 bytes     | the same, with the two bytes inside each register swapped |
+| `epoch32_cdab`  | 4 bytes     | the same, with the two registers swapped (low register first) |
 
 **`length` or `nregisters` is required** for `ascii_*`, `bcd_*` and
 `version_regs`. Those have no width of their own — how many registers the
@@ -626,7 +644,7 @@ them apart by eye:
 | `0x0005 0x000A 0x012C`            | a version, one field per register → `version_regs`, here `5.10.300`. The `300` is why it cannot be a byte-packed format |
 | `0x0207`                          | a version packed into one register → `version_ab` |
 | `0x07EA 0x090E`                   | a date — `0x07EA` is 2026, then month 9, day 14 → `date_ymd_abcd` |
-| `0x68C6 0x7600` (large, climbing)  | epoch seconds — this one is 2025-09-14T08:00:00Z. Two registers; if it decodes to 1970 or 2106, swap to `epoch32_badc` |
+| `0x68C6 0x7600` (large, climbing)  | epoch seconds — this one is 2025-09-14T08:00:00Z. Two registers; if it decodes to 1970 or 2106, try `epoch32_cdab` (registers swapped) |
 
 Three things worth knowing before you start:
 
@@ -636,7 +654,7 @@ Three things worth knowing before you start:
   — it will happily publish `??????`. Check the first read against the label on
   the device.
 - **Byte order is per register, word order is per pair.** `ascii_ba` swaps the
-  two bytes inside each register; `epoch32_badc` swaps the two registers of a
+  two bytes inside each register; `epoch32_cdab` swaps the two registers of a
   32-bit value. They are different axes and a device can need one, the other,
   both or neither.
 - **SunSpec devices are the easy case.** The common model block puts

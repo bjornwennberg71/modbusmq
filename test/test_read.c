@@ -70,7 +70,8 @@ static const expected_text_t expected_text[] = {
     { "t/build_date",     "2026-09-14"          },
     { "t/device_clock",   "2026-09-14T08:30:00" },  // no Z: the device named no timezone
     { "t/last_seen",      "2025-09-14T08:00:00Z" },
-    { "t/last_seen_badc", "2025-09-14T08:00:00Z" },  // same instant, words swapped
+    { "t/last_seen_badc", "2025-09-14T08:00:00Z" },  // same instant, bytes swapped per register
+    { "t/last_seen_cdab", "2025-09-14T08:00:00Z" },  // same instant, registers swapped
     { "t/epoch2000",      "2000-01-01T00:00:00Z" },  // raw 0 shifted by add
     { "t/last_seen_date", "2025-09-14"          },  // channel.timefmt
 };

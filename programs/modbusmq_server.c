@@ -582,7 +582,12 @@ emu_apply(modbusmq_config_t *config, const char *rest, const char *payload)
             modbusmq_channel_t
                 *channel = &input->channels[c];
 
-            if (!channel->topic || strcmp(emu_own_topic(config->mqtt_topic_prefix, channel->topic), rest) != 0)
+            char
+                topic[256];
+
+            // shortcut: module copies share their channels, so a value for one module serves them all
+            if (modbusmq_channel_topic(input, channel, topic, sizeof(topic)) < 0 ||
+                strcmp(emu_own_topic(config->mqtt_topic_prefix, topic), rest) != 0)
             {
                 continue;
             }

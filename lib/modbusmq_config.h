@@ -116,7 +116,11 @@ typedef enum modbusmq_data_format_e
     modbusmq_data_format_date_ymd_abcd,  // uint16 year, uint8 month, uint8 day
     modbusmq_data_format_datetime_regs,  // 6 registers: year, month, day, hour, min, sec
     modbusmq_data_format_epoch32_abcd,   // uint32 seconds since the epoch
-    modbusmq_data_format_epoch32_badc    // ...word-swapped
+    modbusmq_data_format_epoch32_badc,   // ...bytes swapped inside each register
+
+    modbusmq_data_format_cdab,           // int32_t, low word first (Carlo Gavazzi EM24)
+    modbusmq_data_format_uint32_cdab,
+    modbusmq_data_format_epoch32_cdab    // uint32 epoch seconds, low register first
 
 } modbusmq_data_format_e;
 
@@ -125,11 +129,13 @@ typedef enum modbusmq_data_format_e
 #define MODBUSMQ_FORMAT_BA         "int_ba"
 #define MODBUSMQ_FORMAT_ABCD       "int_abcd"
 #define MODBUSMQ_FORMAT_BADC       "int_badc"
+#define MODBUSMQ_FORMAT_CDAB       "int_cdab"
 #define MODBUSMQ_FORMAT_UA         "uint_a"
 #define MODBUSMQ_FORMAT_UAB        "uint_ab"
 #define MODBUSMQ_FORMAT_UBA        "uint_ba"
 #define MODBUSMQ_FORMAT_UABCD      "uint_abcd"
 #define MODBUSMQ_FORMAT_UBADC      "uint_badc"
+#define MODBUSMQ_FORMAT_UCDAB      "uint_cdab"
 
 //
 // config.version at which int_* became signed
@@ -152,6 +158,7 @@ typedef enum modbusmq_data_format_e
 #define MODBUSMQ_FORMAT_DATETIME_REGS "datetime_regs"
 #define MODBUSMQ_FORMAT_EPOCH32_ABCD  "epoch32_abcd"
 #define MODBUSMQ_FORMAT_EPOCH32_BADC  "epoch32_badc"
+#define MODBUSMQ_FORMAT_EPOCH32_CDAB  "epoch32_cdab"
 
 //
 // How much wire a text channel may span, and how much text it may decode to.
@@ -242,22 +249,6 @@ typedef struct modbusmq_channel_t
     int                     min_interval;
     int                     max_interval;
 
-                                   // Runtime state for the decision above, not
-                                   // config: what was last actually published,
-                                   // and when. modbusmq_channel_publish_decide()
-                                   // owns these; modbusmq_config_reset_publish_state()
-                                   // clears them on an MQTT (re)connect so a
-                                   // fresh subscriber is not left waiting on a
-                                   // suppressed channel.
-                                   //
-                                   // numeric re-prints last_value to compare; text has no float, so a hash
-    union
-    {
-        float               last_value;     // numeric formats
-        uint32_t            last_text_hash; // text formats
-    };
-    millitime_t             last_publish_ms;
-
                                    // bitfields truncate silently: range-check before assigning
     uint8_t                 decimals; // 0..9, unset: format default
     uint8_t                 has_decimals:1;
@@ -273,9 +264,28 @@ typedef struct modbusmq_channel_t
     uint8_t                 has_min_change_rel:1;
     uint8_t                 has_min_interval:1;
     uint8_t                 has_max_interval:1;
-    uint8_t                 published:1;
-    uint8_t                 reserved:1;
+    uint8_t                 reserved:2;
 } modbusmq_channel_t;
+
+//
+// Runtime state for the publish decision, not config: what was last actually
+// published, and when. Kept apart from modbusmq_channel_t because the module
+// copies of a template input share one channel array but publish on their own.
+// modbusmq_channel_publish_decide() owns it; modbusmq_config_reset_publish_state()
+// clears it on an MQTT (re)connect.
+//
+typedef struct modbusmq_channel_state_t
+{
+                                   // numeric re-prints last_value to compare; text has no float, so a hash
+    union
+    {
+        float               last_value;     // numeric formats
+        uint32_t            last_text_hash; // text formats
+    };
+    millitime_t             last_publish_ms;
+    uint8_t                 published:1;
+    uint8_t                 reserved:7;
+} modbusmq_channel_state_t;
     
 //
 // Info about one input subscription
@@ -294,8 +304,15 @@ typedef struct modbusmq_input_t
                                    // template, -1 for an input with a fixed
                                    // slave. See "Module templates" in CONFIG.md.
     int                 module;
+    int                 module_id; // what %i prints: module.id, or the index
     int                 channel_max;
+                                   // Module copies of one template share the
+                                   // channels of module 0's copy, topics still
+                                   // holding %i: read a topic through
+                                   // modbusmq_channel_topic(). state is this
+                                   // input's own, channel_max entries.
     struct modbusmq_channel_t *channels;
+    struct modbusmq_channel_state_t *state;
 
                                    // Per-input defaults for the publish rate
                                    // limiting keys above. Copied into any
@@ -313,7 +330,8 @@ typedef struct modbusmq_input_t
     uint8_t             has_min_change_rel:1;
     uint8_t             has_min_interval:1;
     uint8_t             has_max_interval:1;
-    uint8_t             reserved:3;
+    uint8_t             shares_channels:1; // channels belong to module 0's copy
+    uint8_t             reserved:2;
 } modbusmq_input_t;
 
 //
@@ -368,6 +386,7 @@ typedef struct modbusmq_write_t
     char               *name;    // for the log; optional
     int                 slave;
     int                 module;  // as modbusmq_input_t.module
+    int                 module_id;
 
     int                 type;     // modbusmq_type_coil or _HoldingRegister
     int                 function; // modbusmq_write_function_e
@@ -453,6 +472,7 @@ typedef struct modbusmq_config_t
     int                 modbusmq_slave;
     
     int                 input_max;
+    modbusmq_channel_state_t *channel_state; // one allocation behind every input->state
     int                 offset_size;
     int                 query_mode;
                                    // rounds mode: minimum period of one round
@@ -469,8 +489,16 @@ typedef struct modbusmq_config_t
                                    // module_count copies at parse time, copy
                                    // i (0-based) on slave module_slave_first +
                                    // i. module_count 0 is the feature off.
+                                   // Input copies share one channel array.
+                                   // module.slave / module.id lists, when
+                                   // set, replace slave_first + i and the
+                                   // index; the list length is the count.
     int                 module_count;
     int                 module_slave_first;
+    int                 module_nslaves;
+    int                 module_nids;
+    uint8_t            *module_slaves;
+    uint16_t           *module_ids;
 
     char               *mqtt_name;
     char               *mqtt_connect;
@@ -540,7 +568,7 @@ typedef void (*modbusmq_config_unknown_handler_t)(int line, const char *key, con
 extern void                modbusmq_config_set_unknown_handler(modbusmq_config_unknown_handler_t handler, void *user);
 
 //
-// Clear every channel's publish state (published/last_value/last_publish_ms).
+// Clear every input's publish state (published/last_value/last_publish_ms).
 //
 // Call this whenever the MQTT connection is (re)established. A broker restart
 // forgets what we last sent it, so a channel gated by min_change would
@@ -548,6 +576,13 @@ extern void                modbusmq_config_set_unknown_handler(modbusmq_config_u
 // every channel look unpublished so the next poll of each one goes out fresh.
 //
 extern void                modbusmq_config_reset_publish_state(modbusmq_config_t *config);
+
+//
+// A channel's MQTT topic with the module index put in for %i (and %% made %).
+// Use it instead of channel->topic, which still holds %i on a template input.
+// Returns 0, or < 0 with no topic or buf too small.
+//
+extern int                 modbusmq_channel_topic(const modbusmq_input_t *input, const modbusmq_channel_t *channel, char *buf, int size);
 
 // utility functions
 // 

@@ -74,6 +74,18 @@ test_encoders(void)
     CHECK_INT(modbusmq_read_int32_abcd(buf), 123456, "encode/decode abcd round trip");
 
     memset(buf, 0, sizeof(buf));
+    CHECK_INT(modbusmq_encode_value(modbusmq_data_format_cdab, -123456, buf), 4, "encode cdab returns 4");
+    CHECK(buf[0] == 0x1D && buf[1] == 0xC0 && buf[2] == 0xFF && buf[3] == 0xFE, "cdab puts the low word first");
+    CHECK_INT(modbusmq_read_int32_cdab(buf), -123456, "encode/decode cdab round trip, negative");
+    CHECK_INT(modbusmq_config_dataformat("uint_cdab"), modbusmq_data_format_uint32_cdab, "uint_cdab parses");
+
+    // the wire bytes themselves, so a decoder and an encoder cannot agree on the wrong layout
+    const uint8_t
+        lowFirst[4] = { 0x76, 0x00, 0x68, 0xC6 };  // 0x68C67600 = 2025-09-14T08:00:00Z, registers swapped
+    CHECK_INT((uint32_t)modbusmq_read_int32_cdab(lowFirst), 0x68C67600, "cdab swaps the registers");
+    CHECK_INT((uint32_t)modbusmq_read_int32_badc(lowFirst), 0x0076C668, "badc swaps the bytes in each register");
+
+    memset(buf, 0, sizeof(buf));
     CHECK_INT(modbusmq_encode_value(modbusmq_data_format_float_abcd, 3.25, buf), 4, "encode float_abcd returns 4");
     CHECK_FLT(modbusmq_read_float_abcd(buf), 3.25, 0.0001, "encode/decode float round trip");
 }
@@ -235,17 +247,23 @@ test_publish_decide(void)
 
     modbusmq_input_t   input;
     modbusmq_channel_t channel;
+    modbusmq_channel_state_t state;
 
     memset(&input, 0, sizeof(input));
+    input.channels    = &channel;
+    input.channel_max = 1;
+    input.state       = &state;
 
     // defaults are all off, so every poll publishes -- that is deliberate,
     // consumers read cadence as liveness
     memset(&channel, 0, sizeof(channel));
+    memset(&state, 0, sizeof(state));
     CHECK_INT(modbusmq_channel_publish_decide(&input, &channel, 1.0f, "1", 1000), 1, "first publish");
     CHECK_INT(modbusmq_channel_publish_decide(&input, &channel, 1.0f, "1", 1100), 1, "unchanged still publishes by default");
 
     // on_change suppresses an identical printed value
     memset(&channel, 0, sizeof(channel));
+    memset(&state, 0, sizeof(state));
     channel.on_change = 1;
     CHECK_INT(modbusmq_channel_publish_decide(&input, &channel, 1.0f, "1", 1000), 1, "on_change first publish");
     CHECK_INT(modbusmq_channel_publish_decide(&input, &channel, 1.0f, "1", 1100), 0, "on_change suppresses identical text");
@@ -253,6 +271,7 @@ test_publish_decide(void)
 
     // min_interval rate limits
     memset(&channel, 0, sizeof(channel));
+    memset(&state, 0, sizeof(state));
     channel.min_interval = 1000;
     CHECK_INT(modbusmq_channel_publish_decide(&input, &channel, 1.0f, "1", 1000), 1, "min_interval first publish");
     CHECK_INT(modbusmq_channel_publish_decide(&input, &channel, 2.0f, "2", 1500), 0, "min_interval suppresses too-soon");
@@ -260,6 +279,7 @@ test_publish_decide(void)
 
     // max_interval is a heartbeat: it beats on_change
     memset(&channel, 0, sizeof(channel));
+    memset(&state, 0, sizeof(state));
     channel.on_change    = 1;
     channel.max_interval = 1000;
     CHECK_INT(modbusmq_channel_publish_decide(&input, &channel, 1.0f, "1", 1000), 1, "heartbeat first publish");
@@ -268,6 +288,7 @@ test_publish_decide(void)
 
     // min_change deadband
     memset(&channel, 0, sizeof(channel));
+    memset(&state, 0, sizeof(state));
     channel.min_change = 1.0f;
     CHECK_INT(modbusmq_channel_publish_decide(&input, &channel, 10.0f, "10",   1000), 1, "deadband first publish");
     CHECK_INT(modbusmq_channel_publish_decide(&input, &channel, 10.5f, "10.5", 1100), 0, "below deadband suppressed");
@@ -275,6 +296,7 @@ test_publish_decide(void)
 
     // text channel: compared by hash
     memset(&channel, 0, sizeof(channel));
+    memset(&state, 0, sizeof(state));
     channel.format    = modbusmq_data_format_ascii_ab;
     channel.on_change = 1;
     CHECK_INT(modbusmq_channel_publish_decide(&input, &channel, 0, "SN123", 1000), 1, "text first publish");
@@ -282,6 +304,9 @@ test_publish_decide(void)
     CHECK_INT(modbusmq_channel_publish_decide(&input, &channel, 0, "SN124", 1200), 1, "text change published");
 
     CHECK(modbusmq_channel_publish_decide(&input, NULL, 1.0f, "1", 1000) < 0, "null channel rejected");
+
+    input.state = NULL;
+    CHECK_INT(modbusmq_channel_publish_decide(&input, &channel, 0, "SN124", 1300), 1, "no state publishes every poll");
 }
 
 //

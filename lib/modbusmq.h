@@ -16,7 +16,7 @@
 // DEFINES ///////////////////////////////////////////////////////////////////
 
 #define MODBUSMQ_VERSION_MAJOR 2
-#define MODBUSMQ_VERSION_MINOR 6
+#define MODBUSMQ_VERSION_MINOR 7
 #define MODBUSMQ_VERSION_BUILD 0
 
 #define MODBUSMQ_STRINGIFY_(x) #x
@@ -222,9 +222,9 @@ extern int  modbusmq_subscribe(           struct modbusmq_context_t *context, mo
 // in rounds mode or no deep input has that slave.
 //
 extern int  modbusmq_set_focus(           struct modbusmq_context_t *context, int slave);
-// module.count templates: the slave id of module index 0..module.count-1, for
-// modbusmq_set_focus(). < 0 when templates are off or index is out of range.
-extern int  modbusmq_module_slave(        struct modbusmq_context_t *context, int index);
+// module templates: the slave of the module whose topics carry id (%i), for
+// modbusmq_set_focus(). < 0 when templates are off or no module has that id.
+extern int  modbusmq_module_slave(        struct modbusmq_context_t *context, int id);
 // the focus slave, -1 for none
 extern int  modbusmq_get_focus(           struct modbusmq_context_t *context);
 // rounds started, and the duration of the last completed one; either pointer may be NULL
@@ -293,6 +293,7 @@ extern int   modbusmq_read_int16_ab_signed(const uint8_t *data);
 extern int   modbusmq_read_int16_ba_signed(const uint8_t *data);
 extern int   modbusmq_read_int32_abcd(const uint8_t *data);
 extern int   modbusmq_read_int32_badc(const uint8_t *data);
+extern int   modbusmq_read_int32_cdab(const uint8_t *data);
 extern float modbusmq_read_float_abcd(const uint8_t *data);
 extern float modbusmq_read_float_badc(const uint8_t *data);
 extern float modbusmq_read_float_dcba(const uint8_t *data);
@@ -315,9 +316,9 @@ extern int   modbusmq_channel_format_value(const struct modbusmq_input_t *input,
 
 //
 // Decide whether a freshly read channel value should be published now, and
-// record the outcome into the channel's runtime state (last_value or
-// last_text_hash, last_publish_ms, published) when it says yes. input is the
-// channel's input, needed to re-print last_value for the comparison.
+// record the outcome into the channel's entry in input->state (last_value or
+// last_text_hash, last_publish_ms, published) when it says yes. channel must
+// be one of input->channels.
 //
 // text is the value already formatted by modbusmq_channel_format_value() —
 // "unchanged" is judged on what would actually be printed/published, at the
@@ -331,7 +332,7 @@ extern int   modbusmq_channel_format_value(const struct modbusmq_input_t *input,
 //
 // Returns 1 = publish, 0 = suppress, < 0 on bad arguments.
 //
-extern int   modbusmq_channel_publish_decide(const struct modbusmq_input_t *input, struct modbusmq_channel_t *channel, float value, const char *text, millitime_t now_ms);
+extern int   modbusmq_channel_publish_decide(const struct modbusmq_input_t *input, const struct modbusmq_channel_t *channel, float value, const char *text, millitime_t now_ms);
 
 //
 // Text channels: serial numbers, firmware versions, timestamps.

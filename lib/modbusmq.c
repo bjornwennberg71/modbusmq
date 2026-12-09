@@ -1094,6 +1094,17 @@ modbusmq_read_float_dcba(const uint8_t *data)
     return f;
 }
 
+/**
+ * @brief reads out 4 bytes in cdab order (low word first) and combines to an int
+ */
+int32_t
+modbusmq_read_int32_cdab(const uint8_t *data)
+{
+    uint32_t a = data[0], b = data[1], c = data[2], d = data[3];
+    uint32_t value = (c << 24) | (d << 16) | (a << 8) | (b << 0);
+    return (int32_t)value;
+}
+
 float
 modbusmq_read_float_cdab(const uint8_t *data)
 {
@@ -1337,6 +1348,8 @@ modbusmq_read_channel(modbusmq_context_t *context, modbusmq_msg_t *msg, const mo
         case modbusmq_data_format_badc:        f = (int32_t)(uint32_t)modbusmq_read_int32_badc(data + offset); break;
         case modbusmq_data_format_uint32_abcd: f = (uint32_t)modbusmq_read_int32_abcd(data + offset); break;
         case modbusmq_data_format_uint32_badc: f = (uint32_t)modbusmq_read_int32_badc(data + offset); break;
+        case modbusmq_data_format_cdab:        f = modbusmq_read_int32_cdab(data + offset); break;
+        case modbusmq_data_format_uint32_cdab: f = (uint32_t)modbusmq_read_int32_cdab(data + offset); break;
         case modbusmq_data_format_a:           f = data[offset]; break;
         case modbusmq_data_format_int8:        f = (int8_t)data[offset]; break;
         default:
@@ -1393,6 +1406,7 @@ modbusmq_format_is_text(int format)
     case modbusmq_data_format_datetime_regs:
     case modbusmq_data_format_epoch32_abcd:
     case modbusmq_data_format_epoch32_badc:
+    case modbusmq_data_format_epoch32_cdab:
         return 1;
     default:
         return 0;
@@ -1421,6 +1435,7 @@ modbusmq_format_is_time(int format)
     case modbusmq_data_format_datetime_regs:
     case modbusmq_data_format_epoch32_abcd:
     case modbusmq_data_format_epoch32_badc:
+    case modbusmq_data_format_epoch32_cdab:
         return 1;
     default:
         return 0;
@@ -1445,7 +1460,8 @@ int
 modbusmq_format_is_epoch(int format)
 {
     return format == modbusmq_data_format_epoch32_abcd ||
-           format == modbusmq_data_format_epoch32_badc;
+           format == modbusmq_data_format_epoch32_badc ||
+           format == modbusmq_data_format_epoch32_cdab;
 }
 
 //
@@ -1844,6 +1860,9 @@ modbusmq_read_channel_text(modbusmq_context_t *context, modbusmq_msg_t *msg, con
     case modbusmq_data_format_epoch32_badc:
         rc = modbusmq_text_epoch(channel, (uint32_t)modbusmq_read_int32_badc(data), buf, len);
         break;
+    case modbusmq_data_format_epoch32_cdab:
+        rc = modbusmq_text_epoch(channel, (uint32_t)modbusmq_read_int32_cdab(data), buf, len);
+        break;
 
     default:
         modbusmq_logf(MODBUSMQ_LOG_ERROR, "channel %s: unhandled text format %d. action: skip channel\n",
@@ -2013,33 +2032,33 @@ modbusmq_text_hash(const char *text)
 }
 
 static void
-modbusmq_channel_publish_record(modbusmq_channel_t *channel, float value, const char *text, millitime_t now_ms)
+modbusmq_channel_publish_record(const modbusmq_channel_t *channel, modbusmq_channel_state_t *state, float value, const char *text, millitime_t now_ms)
 {
     if (modbusmq_format_is_text(channel->format))
     {
-        channel->last_text_hash = modbusmq_text_hash(text);
+        state->last_text_hash = modbusmq_text_hash(text);
     }
     else
     {
-        channel->last_value = value;
+        state->last_value = value;
     }
-    channel->last_publish_ms = now_ms;
-    channel->published       = 1;
+    state->last_publish_ms = now_ms;
+    state->published       = 1;
 }
 
 // re-printing last_value gives exactly the text that was published
 static int
-modbusmq_channel_text_unchanged(const modbusmq_input_t *input, const modbusmq_channel_t *channel, const char *text)
+modbusmq_channel_text_unchanged(const modbusmq_input_t *input, const modbusmq_channel_t *channel, const modbusmq_channel_state_t *state, const char *text)
 {
     if (modbusmq_format_is_text(channel->format))
     {
-        return modbusmq_text_hash(text) == channel->last_text_hash;
+        return modbusmq_text_hash(text) == state->last_text_hash;
     }
 
     char
         previous[MODBUSMQ_NUMBER_TEXT_MAX];
 
-    if (modbusmq_channel_format_value(input, channel, channel->last_value, previous, sizeof(previous)) < 0)
+    if (modbusmq_channel_format_value(input, channel, state->last_value, previous, sizeof(previous)) < 0)
     {
         return 0;
     }
@@ -2077,9 +2096,10 @@ modbusmq_channel_text_unchanged(const modbusmq_input_t *input, const modbusmq_ch
  * value and text (not the dropped one), so a real change is caught the first
  * time a poll lands outside the window rather than lost.
  *
- * On a publish decision this also updates channel->last_value (or
- * last_text_hash for a text format), channel->last_publish_ms and
- * channel->published, which is why the channel pointer is non-const.
+ * On a publish decision this also updates the channel's entry in
+ * input->state: last_value (or last_text_hash for a text format),
+ * last_publish_ms and published. An input without state (one not built by
+ * the parser) publishes every poll.
  *
  * @param input  : the channel's input, needed to re-print last_value
  * @param channel: channel definition and runtime state
@@ -2090,7 +2110,7 @@ modbusmq_channel_text_unchanged(const modbusmq_input_t *input, const modbusmq_ch
  * @return 1 = publish, 0 = suppress, < 0 on bad arguments
  */
 int
-modbusmq_channel_publish_decide(const modbusmq_input_t *input, modbusmq_channel_t *channel, float value, const char *text, millitime_t now_ms)
+modbusmq_channel_publish_decide(const modbusmq_input_t *input, const modbusmq_channel_t *channel, float value, const char *text, millitime_t now_ms)
 {
     if (!input || !channel || !text)
     {
@@ -2098,18 +2118,29 @@ modbusmq_channel_publish_decide(const modbusmq_input_t *input, modbusmq_channel_
         return -1;
     }
 
-    if (!channel->published)
+    int
+        index = channel - input->channels;
+
+    if (!input->state || index < 0 || index >= input->channel_max)
     {
-        modbusmq_channel_publish_record(channel, value, text, now_ms);
+        return 1;
+    }
+
+    modbusmq_channel_state_t
+        *state = &input->state[index];
+
+    if (!state->published)
+    {
+        modbusmq_channel_publish_record(channel, state, value, text, now_ms);
         return 1;
     }
 
     millitime_t
-        since_publish = now_ms - channel->last_publish_ms;
+        since_publish = now_ms - state->last_publish_ms;
 
     if (channel->max_interval > 0 && since_publish >= (millitime_t)channel->max_interval)
     {
-        modbusmq_channel_publish_record(channel, value, text, now_ms);
+        modbusmq_channel_publish_record(channel, state, value, text, now_ms);
         return 1;
     }
 
@@ -2121,7 +2152,7 @@ modbusmq_channel_publish_decide(const modbusmq_input_t *input, modbusmq_channel_
     int
         change_gated = (channel->on_change || channel->min_change > 0 || channel->min_change_rel > 0);
 
-    if (change_gated && modbusmq_channel_text_unchanged(input, channel, text))
+    if (change_gated && modbusmq_channel_text_unchanged(input, channel, state, text))
     {
         return 0;
     }
@@ -2138,17 +2169,17 @@ modbusmq_channel_publish_decide(const modbusmq_input_t *input, modbusmq_channel_
     if (!modbusmq_format_is_text(channel->format))
     {
         float
-            ref = MODBUSMQ_MAX(fabsf(channel->last_value), fabsf(value));
+            ref = MODBUSMQ_MAX(fabsf(state->last_value), fabsf(value));
         float
             threshold = MODBUSMQ_MAX(channel->min_change, channel->min_change_rel * MODBUSMQ_MAX(1.0f, ref));
 
-        if (threshold > 0 && fabsf(value - channel->last_value) < threshold)
+        if (threshold > 0 && fabsf(value - state->last_value) < threshold)
         {
             return 0;
         }
     }
 
-    modbusmq_channel_publish_record(channel, value, text, now_ms);
+    modbusmq_channel_publish_record(channel, state, value, text, now_ms);
     return 1;
 }
 
@@ -2222,6 +2253,8 @@ modbusmq_encode_value(int format, double value, uint8_t *out)
         case modbusmq_data_format_badc:
         case modbusmq_data_format_uint32_abcd:
         case modbusmq_data_format_uint32_badc:
+        case modbusmq_data_format_cdab:
+        case modbusmq_data_format_uint32_cdab:
             i = (uint32_t)(int64_t)value;
             break;
         default:
@@ -2250,6 +2283,8 @@ modbusmq_encode_value(int format, double value, uint8_t *out)
             out[3] = a; out[2] = b; out[1] = c; out[0] = d;
             break;
         case modbusmq_data_format_float_cdab:
+        case modbusmq_data_format_cdab:
+        case modbusmq_data_format_uint32_cdab:
             out[2] = a; out[3] = b; out[0] = c; out[1] = d;
             break;
         default:
@@ -2496,6 +2531,7 @@ modbusmq_encode_text(const modbusmq_channel_t *channel, const char *text, uint8_
 
     case modbusmq_data_format_epoch32_abcd:
     case modbusmq_data_format_epoch32_badc:
+    case modbusmq_data_format_epoch32_cdab:
     {
         char
             *end = NULL;
@@ -2507,10 +2543,16 @@ modbusmq_encode_text(const modbusmq_channel_t *channel, const char *text, uint8_
             return -1;
         }
 
-        return modbusmq_encode_value(channel->format == modbusmq_data_format_epoch32_abcd
-                                     ? modbusmq_data_format_uint32_abcd
-                                     : modbusmq_data_format_uint32_badc,
-                                     (double)v, out);
+        int
+            format = modbusmq_data_format_uint32_abcd;
+
+        switch (channel->format)
+        {
+        case modbusmq_data_format_epoch32_badc: format = modbusmq_data_format_uint32_badc; break;
+        case modbusmq_data_format_epoch32_cdab: format = modbusmq_data_format_uint32_cdab; break;
+        default: break;
+        }
+        return modbusmq_encode_value(format, (double)v, out);
     }
 
     default:
@@ -2610,6 +2652,7 @@ modbusmq_encode_scaled(modbusmq_context_t *context, const char *name,
             break;
         case modbusmq_data_format_uint32_abcd:
         case modbusmq_data_format_uint32_badc:
+        case modbusmq_data_format_uint32_cdab:
             lo = 0.0;           hi = 4294967295.0;
             break;
         default:
@@ -5287,17 +5330,17 @@ modbusmq_set_focus(modbusmq_context_t *context, int slave)
  *
  * @brief The slave id of a module, for modbusmq_set_focus().
  *
- * A UI counts modules 0..module.count-1, the way the topics do (%i); the bus
- * counts slaves from module.slave_first. This is the one place that maps the
- * first onto the second, so an application never needs to know the base.
+ * A UI knows a module by the id its topics carry (%i: module.id, or the index
+ * 0..module.count-1); the bus by its slave (module.slave, or module.slave_first
+ * + index). This is the one place that maps the first onto the second.
  *
  * @param context: allocated context, with a config set
- * @param index: module index, 0..module.count-1
+ * @param id: the module id as the topics print it
  *
- * @return the slave, or < 0 when module templates are off or index is out of range
+ * @return the slave, or < 0 when module templates are off or no module has id
  */
 int
-modbusmq_module_slave(modbusmq_context_t *context, int index)
+modbusmq_module_slave(modbusmq_context_t *context, int id)
 {
     if (!context || !context->config)
     {
@@ -5305,13 +5348,20 @@ modbusmq_module_slave(modbusmq_context_t *context, int index)
         return -1;
     }
 
-    if (index < 0 || index >= context->config->module_count)
+    const modbusmq_config_t
+        *config = context->config;
+
+    for(int m = 0; m < config->module_count; ++m)
     {
-        errno = ERANGE;
-        return -1;
+        if ((config->module_ids ? config->module_ids[m] : m) != id)
+        {
+            continue;
+        }
+        return config->module_slaves ? config->module_slaves[m] : config->module_slave_first + m;
     }
 
-    return context->config->module_slave_first + index;
+    errno = ERANGE;
+    return -1;
 }
 
 /**

@@ -557,12 +557,18 @@ modbusmq_subscription_callback(struct modbusmq_context_t *context, modbusmq_msg_
         *modbusmq_config = modbusmq_config_get();
 #endif
     char
-        value[MODBUSMQ_TEXT_MAX];
+        value[MODBUSMQ_TEXT_MAX],
+        topic[256];
 
     for(int c = 0; c < input->channel_max; ++c)
     {
         modbusmq_channel_t
             *channel = &input->channels[c];
+
+        if (modbusmq_channel_topic(input, channel, topic, sizeof(topic)) < 0)
+        {
+            continue; // an unused channel slot, or a topic longer than MQTT wants anyway
+        }
 
         //
         // Skip rather than publish: a channel outside the received data decodes
@@ -607,7 +613,7 @@ modbusmq_subscription_callback(struct modbusmq_context_t *context, modbusmq_msg_
 
         if (modbusmq_channel_publish_decide(input, channel, f, value, millitime()) == 0)
         {
-            modbusmq_logf(MODBUSMQ_LOG_DEBUG, "%s=%s suppressed (unchanged or too soon)\n", channel->topic, value);
+            modbusmq_logf(MODBUSMQ_LOG_DEBUG, "%s=%s suppressed (unchanged or too soon)\n", topic, value);
             continue;
         }
 
@@ -625,7 +631,7 @@ modbusmq_subscription_callback(struct modbusmq_context_t *context, modbusmq_msg_
                 qos    = channel->has_qos    ? channel->qos    : modbusmq_config->mqtt_qos;
 
             int
-                rc = mosquitto_publish(GI.mosq, NULL, channel->topic, strlen(value), value, qos, retain);
+                rc = mosquitto_publish(GI.mosq, NULL, topic, strlen(value), value, qos, retain);
             if (rc == MOSQ_ERR_NO_CONN || rc == MOSQ_ERR_CONN_LOST)
             {
                 modbusmq_logf(MODBUSMQ_LOG_INFO, "MQTT: lost connection while publishing, will reconnect\n");
@@ -633,11 +639,11 @@ modbusmq_subscription_callback(struct modbusmq_context_t *context, modbusmq_msg_
             }
             else if (rc != MOSQ_ERR_SUCCESS)
             {
-                fprintf(stderr, "Unable to publish to MQTT %s=%s (rc=%d)\n", channel->topic, value, rc);
+                fprintf(stderr, "Unable to publish to MQTT %s=%s (rc=%d)\n", topic, value, rc);
             }
         }
 #endif
-        modbusmq_logf(MODBUSMQ_LOG_INFO, "%s=%s\n", channel->topic, value);
+        modbusmq_logf(MODBUSMQ_LOG_INFO, "%s=%s\n", topic, value);
     }
     fflush(stdout);
 }

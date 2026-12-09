@@ -97,6 +97,22 @@ parse_text(const char *body, char *const *overrides, int noverrides)
 //
 // The fixture as the file has it: 2 modules from slave 1.
 //
+//
+// A channel's topic as it is published, %i put in.
+//
+static const char *
+topic_of(const modbusmq_input_t *input, int c)
+{
+    static char
+        buf[256];
+
+    if (modbusmq_channel_topic(input, &input->channels[c], buf, sizeof(buf)) < 0)
+    {
+        return "?";
+    }
+    return buf;
+}
+
 static void
 test_file_values(const char *filename)
 {
@@ -171,12 +187,14 @@ test_overrides(const char *filename)
         snprintf(what, sizeof(what), "input %d address", i+1);
         CHECK_INT(input->address, want[i].address, what);
         snprintf(what, sizeof(what), "input %d topic", i+1);
-        CHECK_STR(input->channels[0].topic, want[i].topic, what);
+        CHECK_STR(topic_of(input, 0), want[i].topic, what);
     }
 
-    // the second channel, and everything else copied, not shared
-    CHECK_STR(config->inputs[7].channels[1].topic, "battery/3/soc", "second channel topic");
-    CHECK(config->inputs[0].channels != config->inputs[3].channels, "each copy has its own channels");
+    // the channels are shared, the publish state is not
+    CHECK_STR(topic_of(&config->inputs[7], 1), "battery/3/soc", "second channel topic");
+    CHECK_STR(config->inputs[7].channels[1].topic, "battery/%i/soc", "shared topic keeps %i");
+    CHECK(config->inputs[0].channels == config->inputs[3].channels, "module copies share channels");
+    CHECK(config->inputs[0].state != config->inputs[3].state, "each copy has its own state");
     CHECK_INT(config->inputs[5].tier, modbusmq_tier_fast, "tier copied (fast)");
     CHECK_INT(config->inputs[6].tier, modbusmq_tier_deep, "tier copied (deep)");
     CHECK_FLT(config->inputs[7].channels[0].value, 5120, 0.01, "value copied");
@@ -262,22 +280,61 @@ test_rules(void)
                          FIXED_INPUT(1, "s/100%%")
                          TEMPLATE_INPUT(2, "b/%i/v%%"), NULL, 0), 0, "mixed fixed + template");
     CHECK_INT(modbusmq_config_get()->input_max, 3, "...1 + 1 x 2");
-    CHECK_STR(modbusmq_config_get()->inputs[0].channels[0].topic, "s/100%", "...%% in a fixed topic");
-    CHECK_STR(modbusmq_config_get()->inputs[2].channels[0].topic, "b/1/v%", "...%% next to %i");
+    CHECK_STR(topic_of(&modbusmq_config_get()->inputs[0], 0), "s/100%", "...%% in a fixed topic");
+    CHECK_STR(topic_of(&modbusmq_config_get()->inputs[2], 0), "b/1/v%", "...%% next to %i");
 
     // the prefix may carry %i too
     CHECK_INT(parse_text("module.count = 2\n"
                          "mqtt.topic_prefix = rack/%i/\n"
                          "input.max = 1\n"
                          TEMPLATE_INPUT(1, "v"), NULL, 0), 0, "%i in mqtt.topic_prefix");
-    CHECK_STR(modbusmq_config_get()->inputs[1].channels[0].topic, "rack/1/v", "...prefix expanded");
+    CHECK_STR(topic_of(&modbusmq_config_get()->inputs[1], 0), "rack/1/v", "...prefix expanded");
 
     // count 0 is the feature off: a file without templates is untouched
     CHECK_INT(parse_text("input.max = 1\n"
                          FIXED_INPUT(1, "s/v"), NULL, 0), 0, "no templates, no module keys");
     CHECK_INT(modbusmq_config_get()->input_max, 1, "...one input");
 
+    // non-linear slave and id lists, the way a rack gets rewired
+    CHECK_INT(parse_text("module.slave = 1, 2, 3\n"
+                         "module.id = 1,13,100\n"
+                         "input.max = 1\n"
+                         TEMPLATE_INPUT(1, "b/%i/v"), NULL, 0), 0, "module.slave + module.id lists");
+    CHECK_INT(modbusmq_config_get()->module_count, 3, "...count from the lists");
+    CHECK_INT(modbusmq_config_get()->inputs[1].slave, 2, "...module 1 on slave 2");
+    CHECK_STR(topic_of(&modbusmq_config_get()->inputs[1], 0), "b/13/v", "...module 1 publishes id 13");
+    CHECK_STR(topic_of(&modbusmq_config_get()->inputs[2], 0), "b/100/v", "...module 2 publishes id 100");
+    {
+        struct modbusmq_context_t
+            *context = modbusmq_tcp_context("tcp://localhost:1");
+
+        modbusmq_set_config(context, modbusmq_config_get());
+        CHECK_INT(modbusmq_module_slave(context, 13), 2, "...id 13 -> slave 2");
+        CHECK(modbusmq_module_slave(context, 2) < 0, "...id 2 is no module");
+        modbusmq_free(context);
+    }
+    char
+        *list_override[] = { "module.slave=40,47,90" };
+    CHECK_INT(parse_text("input.max = 1\n"
+                         TEMPLATE_INPUT(1, "b/%i/v"), list_override, 1), 0, "module.slave from -e alone");
+    CHECK_INT(modbusmq_config_get()->inputs[2].slave, 90, "...module 2 on slave 90");
+    CHECK_STR(topic_of(&modbusmq_config_get()->inputs[2], 0), "b/2/v", "...ids default to the index");
+
     // the refusals
+    CHECK(parse_text("module.count = 4\n"
+                     "module.slave = 1,2,3\n"
+                     "input.max = 1\n"
+                     TEMPLATE_INPUT(1, "b/%i/v"), NULL, 0) < 0, "module.count disagreeing with module.slave is refused");
+    CHECK(parse_text("module.slave = 1,2\n"
+                     "module.id = 1,2,3\n"
+                     "input.max = 1\n"
+                     TEMPLATE_INPUT(1, "b/%i/v"), NULL, 0) < 0, "lists of different length are refused");
+    CHECK(parse_text("module.slave = 1,2,1\n"
+                     "input.max = 1\n"
+                     TEMPLATE_INPUT(1, "b/%i/v"), NULL, 0) < 0, "a slave listed twice is refused");
+    CHECK(parse_text("module.slave = 1,248\n"
+                     "input.max = 1\n"
+                     TEMPLATE_INPUT(1, "b/%i/v"), NULL, 0) < 0, "a slave past 247 is refused");
     CHECK(parse_text("module.count = 2\n"
                      "input.max = 1\n"
                      TEMPLATE_INPUT(1, "b/v"), NULL, 0) < 0, "template topic without %i is refused");
@@ -314,7 +371,7 @@ test_rules(void)
         }
         CHECK_INT(parse_text(body, NULL, 0), 0, "32 modules x 10 inputs x 9 channels");
         CHECK_INT(modbusmq_config_get()->input_max, 320, "...320 inputs");
-        CHECK_STR(modbusmq_config_get()->inputs[319].channels[8].topic, "b/31/10/9", "...last topic");
+        CHECK_STR(topic_of(&modbusmq_config_get()->inputs[319], 8), "b/31/10/9", "...last topic");
         CHECK_INT(modbusmq_config_get()->inputs[319].slave, 70, "...last slave");
     }
 
