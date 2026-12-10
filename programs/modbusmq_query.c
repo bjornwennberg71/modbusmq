@@ -46,6 +46,7 @@ typedef struct global_info
     int         add;
     int         function;    // modbusmq_write_function_e; --function was given, register writes only
     int         dry_run;     // build and print the frame, send nothing
+    int         reply_byte_count; // --reply-byte-count: same as modbusmq.reply_byte_count = 1
     int         timeout_ms;  // --timeout was given; 0 means "not given, keep modbusmq_send()'s own 2000ms default"
     const char *prefix;      // --prefix, mqtt:// mode only
     const char *raw;         // --raw request text, mqtt:// mode only
@@ -96,6 +97,9 @@ print_help(int argc, char **argv, int print_long)
         printf("                        function 06. A device whose function-code table has no 06\n");
         printf("                        (some do not) needs this -- confirmed on real hardware.\n");
         printf("--dry-run            : show the frame that would be sent, and send nothing.\n");
+        printf("--reply-byte-count   : accept a read reply longer than naddr * 2 bytes, for a\n");
+        printf("                        device that counts naddr in data items. The same as\n");
+        printf("                        modbusmq.reply_byte_count = 1 in a config.\n");
         printf("--timeout ms         : max time to wait for a response before giving up.\n");
         printf("                        Default 2000ms if not given.\n");
         printf("\n");
@@ -126,6 +130,10 @@ parse_argv(int argc, char **argv)
         {
             print_help(argc, argv, 1);
             return 1;
+        }
+        else if (strcmp(argv[a], "--reply-byte-count") == 0)
+        {
+            GI.reply_byte_count = 1;
         }
         else if (strncmp(argv[a], "mqtt://", 7) == 0 ||
                  strstr(argv[a], "tcp") || strstr(argv[a], "rtu"))
@@ -512,6 +520,16 @@ main(int argc, char **argv)
     
     modbusmq_config_t
         *modbusmq_config = modbusmq_config_get();
+
+    //
+    // The reply header check reads this from the context's config, which is otherwise not set
+    // in this program.
+    //
+    if (GI.reply_byte_count)
+    {
+        modbusmq_config->reply_byte_count = 1;
+        modbusmq_set_config(context, modbusmq_config);
+    }
 
     //
     // RTU ONLY

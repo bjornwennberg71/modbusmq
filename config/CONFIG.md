@@ -97,6 +97,14 @@ modbusmq.na_value = 0xFFFF   # raw register value meaning "no value"; absent = o
 
 Some devices send a fixed raw value for "not available" (Shoto: 0xFFFF in any register). Scaled, it looks real: 655.35 V. With `na_value` set, a 16-bit `int_*`/`uint_*` channel whose raw register equals it reads as NaN and publishes `null`, checked before `add`/`mod`/`mul`. Bit, 32-bit, float and text formats are never matched. One global setting, no per-channel override. On a signed channel 0xFFFF is also a legitimate raw −1, which then publishes as `null` too.
 
+### Item-counted replies
+
+```
+modbusmq.reply_byte_count = 0   # 1 accepts a register read reply longer than count * 2 (RTU only)
+```
+
+Some devices (Kingsi KSP) count the quantity of a function 3/4 read in data items, not registers: a 32-bit value is one item of 4 bytes, a serial number one item of 8. The reply then declares more than `count * 2` bytes, which modbusmq normally discards as a stale reply. With `reply_byte_count = 1` an even byte count up to `count * 8` is accepted and framed by the reply's own byte count. Set `naddress` to the number of items, and channel offsets stay byte offsets into the reply. `modbusmq_query --reply-byte-count` does the same for a one-shot read.
+
 ### Raw requests
 
 ```

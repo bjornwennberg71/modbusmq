@@ -10,6 +10,8 @@
 //
 #include "modbusmq.h"
 #include "modbusmq_config.h"
+#include "modbusmq_internal.h"
+#include "modbusmq_rtu.h"
 #include "test_common.h"
 
 #include <stdio.h>
@@ -455,6 +457,67 @@ test_write_encode_block(void)
     modbusmq_free(context);
 }
 
+//
+// @brief header check of one fc 3 reply to "slave 17, 0x1804, count" whose byte count is declared
+//
+// @return what modbusmq_rtu_msg_check_header() returns: bytes still to read, or < 0 on discard
+//
+static int
+check_reply_header(struct modbusmq_context_t *context, int count, int declared_nbytes)
+{
+    modbusmq_msg_t
+        msg;
+
+    memset(&msg, 0, sizeof(msg));
+    modbusmq_set_slave(context, 17);
+    modbusmq_frame_read_holding_registers(context, &msg.frame[0], 0x1804, count);
+    msg.frame[0].is_writer = 1;
+    msg.frame[1].buf[0]    = 17;
+    msg.frame[1].buf[1]    = 0x03;
+    msg.frame[1].buf[2]    = (uint8_t)declared_nbytes;
+    msg.frame[1].xmit      = 3;
+
+    return modbusmq_rtu_msg_check_header(context, &msg);
+}
+
+//
+// modbusmq.reply_byte_count: a device that counts a read in data items, not
+// registers (Kingsi), declares more than count * 2 bytes
+//
+static void
+test_reply_byte_count(void)
+{
+    printf("reply_byte_count\n");
+
+    struct modbusmq_context_t *context = modbusmq_rtu_context("/dev/null", 9600, 'N', 8, 1);
+    CHECK(context != NULL, "context allocated without connecting");
+    if (!context)
+    {
+        return;
+    }
+
+    modbusmq_config_t
+        config;
+
+    memset(&config, 0, sizeof(config));
+    modbusmq_set_config(context, &config);
+
+    // 12 items from 0x1804 on a Kingsi: ten 4-byte values and two 2-byte ones
+    CHECK(check_reply_header(context, 12, 44) < 0, "off: a longer reply is discarded");
+    CHECK_INT(check_reply_header(context, 12, 24), 24 + 2, "off: count * 2 is read");
+
+    config.reply_byte_count = 1;
+    CHECK_INT(check_reply_header(context, 12, 44), 44 + 2, "on: the declared byte count is read");
+    CHECK_INT(check_reply_header(context, 12, 24), 24 + 2, "on: count * 2 is still read");
+    CHECK_INT(check_reply_header(context, 1, 8), 8 + 2, "on: one 8-byte item is read");
+    CHECK(check_reply_header(context, 1, 10) < 0, "on: more than 4 registers per item is discarded");
+    CHECK(check_reply_header(context, 12, 45) < 0, "on: an odd byte count is discarded");
+    CHECK(check_reply_header(context, 12, 22) < 0, "on: a shorter reply is discarded");
+
+    modbusmq_set_config(context, NULL);
+    modbusmq_free(context);
+}
+
 int
 main(void)
 {
@@ -469,6 +532,7 @@ main(void)
     test_publish_decide();
     test_write_encode();
     test_write_encode_block();
+    test_reply_byte_count();
 
     return test_summary("test_scaling");
 }
