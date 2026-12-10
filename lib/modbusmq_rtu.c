@@ -43,6 +43,7 @@
 
 // INCLUDES //////////////////////////////////////////////////////////////////
 #include "modbusmq_internal.h"
+#include "modbusmq_config.h"
 #include "modbusmq_rtu.h"
 #include "modbusmq_log.h"
 
@@ -1089,6 +1090,34 @@ modbusmq_rtu_expected_nbytes(modbusmq_context_t *context, modbusmq_frame_t *writ
 
 //////////////////////////////////////////////////////////////////////////////
 //
+// modbusmq.reply_byte_count: some devices (Kingsi KSP) count the quantity of a
+// register read in data items of 2, 4 or 8 bytes, not in 16-bit registers, so
+// the reply declares more than count * 2 bytes. Each item is 1 to 4 registers,
+// which still bounds the byte count and keeps a little of the stale-reply check.
+//
+// @return 1 when the declared byte count is accepted as such a reply
+//
+static int
+modbusmq_rtu_reply_counts_items(modbusmq_context_t *context, modbusmq_frame_t *writer, int declared_nbytes, int expected_nbytes)
+{
+    if (!context->config || !context->config->reply_byte_count)
+    {
+        return 0;
+    }
+
+    int
+        function = modbusmq_rtu_frame_function(context, writer);
+
+    if (function != MODBUSMQ_READ_HOLDING_REGISTERS && function != MODBUSMQ_READ_INPUT_REGISTERS)
+    {
+        return 0;
+    }
+
+    return declared_nbytes > expected_nbytes && declared_nbytes <= expected_nbytes * 4 && (declared_nbytes % 2) == 0;
+}
+
+//////////////////////////////////////////////////////////////////////////////
+//
 // check partial res header
 int
 modbusmq_rtu_msg_check_header(modbusmq_context_t *context, modbusmq_msg_t *msg)
@@ -1180,6 +1209,10 @@ modbusmq_rtu_msg_check_header(modbusmq_context_t *context, modbusmq_msg_t *msg)
         // additionally echoes the OR-mask(2)
         //
         newlen = (modbusmq_rtu_frame_function(context, writer) == MODBUSMQ_MASK_WRITE_REGISTER) ? 10 : 8;
+    }
+    else if (modbusmq_rtu_reply_counts_items(context, writer, reader->buf[2], expected_nbytes))
+    {
+        newlen = reader->buf[2] + context->header_length + 2;
     }
     else if (reader->buf[2] != expected_nbytes)
     {

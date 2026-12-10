@@ -498,7 +498,7 @@ typedef struct modbusmq_config_t
     uint8_t             has_publish_max_interval:1;
     uint8_t             has_na_value:1;              // modbusmq.na_value is in the config
     uint8_t             raw_write:1;                 // modbusmq.raw_write: modbusmq_raw_request() may write
-    uint8_t             reserved:1;
+    uint8_t             reply_byte_count:1;          // modbusmq.reply_byte_count: a register read reply may be longer than count * 2
 } modbusmq_config_t;
 
     
